@@ -29,7 +29,13 @@ This repo does **not** include the installed-package patch itself. Instead it in
 
 - `seqada-snapshot/scripts/patch-gsd-handoff-gate.py`
 
-That patcher modifies the installed `gsd-pi` package locally to add the project-required pre-dispatch handoff verifier hook.
+That patcher modifies the installed `gsd-pi` package locally to add the project-required handoff and activation-recovery behavior:
+
+- pre-dispatch milestone handoff verification
+- stale advisory milestone worktree recreation
+- activation prepare on freshly recreated milestone worktrees
+- planning-phase refresh allowance while `refreshRequired` is still true
+- repeated `mark-ready` attempts before execution continues
 
 ## Restore into seqada
 

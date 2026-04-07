@@ -5,7 +5,6 @@ import argparse
 import datetime as dt
 import hashlib
 import json
-import os
 import re
 import subprocess
 import sys
@@ -169,6 +168,198 @@ def save_state(worktree: Path, state: dict[str, Any]) -> Path:
     return state_path
 
 
+def status_payload(
+    *,
+    ok: bool,
+    status: str,
+    message: str,
+    branch: str,
+    milestone_id: str | None,
+    state_path: Path | None,
+    state: dict[str, Any] | None,
+    integration_branch: str,
+    current_integration: str | None,
+    safe_auto_recreate: bool = False,
+    can_auto_refresh: bool = False,
+) -> dict[str, Any]:
+    refreshed_files = state.get("refreshedFiles") if state else []
+    return {
+        "ok": ok,
+        "applicable": milestone_id is not None,
+        "status": status,
+        "message": message,
+        "branch": branch,
+        "milestoneId": milestone_id,
+        "integrationBranch": integration_branch,
+        "integrationHead": current_integration,
+        "statePath": str(state_path) if state_path else None,
+        "predecessorMilestoneId": state.get("predecessorMilestoneId") if state else None,
+        "prepared": bool(state.get("activationPreparedAt")) if state else False,
+        "activationPreparedAt": state.get("activationPreparedAt") if state else None,
+        "refreshRequired": bool(state.get("refreshRequired")) if state else False,
+        "readyMarkedAt": state.get("readyMarkedAt") if state else None,
+        "refreshedFiles": refreshed_files if isinstance(refreshed_files, list) else [],
+        "refreshedFilesCount": len(refreshed_files) if isinstance(refreshed_files, list) else 0,
+        "safeAutoRecreate": safe_auto_recreate,
+        "canAutoRefresh": can_auto_refresh,
+    }
+
+
+def assess_state(worktree_dir: Path, integration_branch: str) -> dict[str, Any]:
+    branch = current_branch(worktree_dir)
+    milestone_id = milestone_id_from_branch(branch)
+    if not milestone_id:
+        return status_payload(
+            ok=True,
+            status="not-milestone",
+            message=f"Branch '{branch}' is not a milestone worktree; handoff verification skipped.",
+            branch=branch,
+            milestone_id=None,
+            state_path=None,
+            state=None,
+            integration_branch=integration_branch,
+            current_integration=None,
+        )
+
+    root = repo_root(worktree_dir)
+    current_integration = integration_head(worktree_dir, integration_branch)
+    state_path = state_file_for(worktree_dir)
+    if not state_path.exists():
+        return status_payload(
+            ok=False,
+            status="state-missing",
+            message="Milestone handoff state is missing for this worktree. Recreate the worktree or run the bootstrap/init step again.",
+            branch=branch,
+            milestone_id=milestone_id,
+            state_path=state_path,
+            state=None,
+            integration_branch=integration_branch,
+            current_integration=current_integration,
+            safe_auto_recreate=True,
+        )
+
+    state = json.loads(state_path.read_text())
+
+    if state.get("milestoneId") != milestone_id:
+        return status_payload(
+            ok=False,
+            status="state-mismatch",
+            message=f"Milestone handoff state is for {state.get('milestoneId')} but current branch is {milestone_id}. Recreate this worktree.",
+            branch=branch,
+            milestone_id=milestone_id,
+            state_path=state_path,
+            state=state,
+            integration_branch=integration_branch,
+            current_integration=current_integration,
+            safe_auto_recreate=True,
+        )
+
+    predecessor = state.get("predecessorMilestoneId")
+    if predecessor:
+        summary_rel = state.get("predecessorSummary")
+        validation_rel = state.get("predecessorValidation")
+        if not summary_rel or not (root / summary_rel).exists():
+            return status_payload(
+                ok=False,
+                status="missing-predecessor-summary",
+                message=f"Predecessor summary for {predecessor} is missing.",
+                branch=branch,
+                milestone_id=milestone_id,
+                state_path=state_path,
+                state=state,
+                integration_branch=integration_branch,
+                current_integration=current_integration,
+            )
+        if not validation_rel or not (root / validation_rel).exists():
+            return status_payload(
+                ok=False,
+                status="missing-predecessor-validation",
+                message=f"Predecessor validation for {predecessor} is missing.",
+                branch=branch,
+                milestone_id=milestone_id,
+                state_path=state_path,
+                state=state,
+                integration_branch=integration_branch,
+                current_integration=current_integration,
+            )
+
+    recorded_integration = state.get("integrationHeadAtPrepare") or state.get("integrationHeadAtCreate")
+    if recorded_integration != current_integration:
+        refreshed_files = state.get("refreshedFiles") or []
+        safe_auto_recreate = bool(
+            state.get("refreshRequired", True)
+            and not state.get("readyMarkedAt")
+            and len(refreshed_files) == 0
+        )
+        return status_payload(
+            ok=False,
+            status="stale-worktree",
+            message="This milestone worktree is stale relative to the current gsd/integration head. Recreate the worktree and re-run milestone activation refresh before continuing.",
+            branch=branch,
+            milestone_id=milestone_id,
+            state_path=state_path,
+            state=state,
+            integration_branch=integration_branch,
+            current_integration=current_integration,
+            safe_auto_recreate=safe_auto_recreate,
+        )
+
+    refreshed_files = state.get("refreshedFiles") or []
+    if state.get("refreshRequired", True):
+        can_auto_refresh = bool(state.get("activationPreparedAt"))
+        return status_payload(
+            ok=False,
+            status="refresh-required",
+            message="Milestone handoff refresh is still required. Run the prepare step, refresh milestone research/plan files against predecessor closeout + current repo truth, then mark the worktree ready before executing tasks.",
+            branch=branch,
+            milestone_id=milestone_id,
+            state_path=state_path,
+            state=state,
+            integration_branch=integration_branch,
+            current_integration=current_integration,
+            can_auto_refresh=can_auto_refresh,
+        )
+
+    if not refreshed_files:
+        return status_payload(
+            ok=False,
+            status="missing-refreshed-files",
+            message="No refreshed milestone files were recorded for this handoff.",
+            branch=branch,
+            milestone_id=milestone_id,
+            state_path=state_path,
+            state=state,
+            integration_branch=integration_branch,
+            current_integration=current_integration,
+        )
+
+    missing = [rel for rel in refreshed_files if not (root / rel).exists()]
+    if missing:
+        return status_payload(
+            ok=False,
+            status="missing-refreshed-artifacts",
+            message="Previously refreshed milestone files are missing: " + ", ".join(missing),
+            branch=branch,
+            milestone_id=milestone_id,
+            state_path=state_path,
+            state=state,
+            integration_branch=integration_branch,
+            current_integration=current_integration,
+        )
+
+    return status_payload(
+        ok=True,
+        status="ok",
+        message=f"Milestone handoff verified for {milestone_id} on {branch}.",
+        branch=branch,
+        milestone_id=milestone_id,
+        state_path=state_path,
+        state=state,
+        integration_branch=integration_branch,
+        current_integration=current_integration,
+    )
+
+
 def init_state(source_dir: Path, worktree_dir: Path, integration_branch: str) -> int:
     branch = current_branch(worktree_dir)
     milestone_id = milestone_id_from_branch(branch)
@@ -294,52 +485,20 @@ def mark_ready(worktree_dir: Path, integration_branch: str) -> int:
 
 
 def verify_state(worktree_dir: Path, integration_branch: str) -> int:
-    branch = current_branch(worktree_dir)
-    milestone_id = milestone_id_from_branch(branch)
-    if not milestone_id:
-        print(f"Branch '{branch}' is not a milestone worktree; handoff verification skipped.")
+    assessment = assess_state(worktree_dir, integration_branch)
+    if assessment["ok"]:
+        print(assessment["message"])
         return 0
+    raise HandoffError(assessment["message"])
 
-    state = load_state(worktree_dir)
-    root = repo_root(worktree_dir)
 
-    if state.get("milestoneId") != milestone_id:
-        raise HandoffError(
-            f"Milestone handoff state is for {state.get('milestoneId')} but current branch is {milestone_id}. Recreate this worktree."
-        )
-
-    predecessor = state.get("predecessorMilestoneId")
-    if predecessor:
-        summary_rel = state.get("predecessorSummary")
-        validation_rel = state.get("predecessorValidation")
-        if not summary_rel or not (root / summary_rel).exists():
-            raise HandoffError(f"Predecessor summary for {predecessor} is missing.")
-        if not validation_rel or not (root / validation_rel).exists():
-            raise HandoffError(f"Predecessor validation for {predecessor} is missing.")
-
-    recorded_integration = state.get("integrationHeadAtPrepare") or state.get("integrationHeadAtCreate")
-    current_integration = integration_head(worktree_dir, integration_branch)
-    if recorded_integration != current_integration:
-        raise HandoffError(
-            "This milestone worktree is stale relative to the current gsd/integration head. Recreate the worktree and re-run milestone activation refresh before continuing."
-        )
-
-    if state.get("refreshRequired", True):
-        raise HandoffError(
-            "Milestone handoff refresh is still required. Run the prepare step, refresh milestone research/plan files against predecessor closeout + current repo truth, then mark the worktree ready before executing tasks."
-        )
-
-    refreshed_files = state.get("refreshedFiles") or []
-    if not refreshed_files:
-        raise HandoffError("No refreshed milestone files were recorded for this handoff.")
-    missing = [rel for rel in refreshed_files if not (root / rel).exists()]
-    if missing:
-        raise HandoffError(
-            "Previously refreshed milestone files are missing: " + ", ".join(missing)
-        )
-
-    print(f"Milestone handoff verified for {milestone_id} on {branch}.")
-    return 0
+def print_status(worktree_dir: Path, integration_branch: str, as_json: bool) -> int:
+    assessment = assess_state(worktree_dir, integration_branch)
+    if as_json:
+        print(json.dumps(assessment, indent=2, sort_keys=True))
+    else:
+        print(assessment["message"])
+    return 0 if assessment["ok"] else 1
 
 
 def main() -> int:
@@ -363,6 +522,11 @@ def main() -> int:
     verify_parser.add_argument("--worktree-dir", default=".")
     verify_parser.add_argument("--integration-branch", default="gsd/integration")
 
+    status_parser = subparsers.add_parser("status", help="Inspect the current milestone handoff status.")
+    status_parser.add_argument("--worktree-dir", default=".")
+    status_parser.add_argument("--integration-branch", default="gsd/integration")
+    status_parser.add_argument("--json", action="store_true")
+
     args = parser.parse_args()
 
     try:
@@ -374,6 +538,8 @@ def main() -> int:
             return mark_ready(Path(args.worktree_dir).resolve(), args.integration_branch)
         if args.command == "verify":
             return verify_state(Path(args.worktree_dir).resolve(), args.integration_branch)
+        if args.command == "status":
+            return print_status(Path(args.worktree_dir).resolve(), args.integration_branch, args.json)
         raise HandoffError(f"Unknown command: {args.command}")
     except HandoffError as exc:
         print(f"HANDOFF BLOCKED: {exc}", file=sys.stderr)
